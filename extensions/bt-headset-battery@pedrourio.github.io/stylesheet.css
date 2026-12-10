@@ -23,3 +23,11 @@
 .bthb-on-anc { color: #62a0ea; font-weight: bold; }
 .bthb-on-ambient { color: #f6d32d; font-weight: bold; }
 .bthb-pending { opacity: 0.6; }
+
+/* AirPods */
+.bthb-parts { font-size: 0.85em; color: rgba(255, 255, 255, 0.7); }
+.bthb-on-off { color: #57e389; font-weight: bold; }
+.bthb-on-transparency { color: #f6d32d; font-weight: bold; }
+.bthb-on-adaptive { color: #c061cb; font-weight: bold; }
+.bthb-badge-transparency { color: #f6d32d; }
+.bthb-badge-adaptive { color: #c061cb; }

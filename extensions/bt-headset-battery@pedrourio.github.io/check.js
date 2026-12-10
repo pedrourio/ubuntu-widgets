@@ -1,6 +1,7 @@
 // gjs -m check.js  → falha com exceção se alguma regra de qcy.js ou wave.js quebrar.
 import {MODES, frame, readModeFrame, setModeFrame, FrameParser, modeFromPayload, controlMac} from './qcy.js';
 import {COLS, STYLES, HOLD, MORPH, levels, Smoother, segments, morph, blend} from './wave.js';
+import {AIRPODS_MODES, AAP_START, modeCommands, parseAap} from './airpods.js';
 
 const assert = (cond, msg) => {
     if (!cond)
@@ -75,3 +76,18 @@ assert(segments('dots', 0, lv, 0, W, H).length === 5 && segments('bars', 0, lv, 
 const bl = blend([[0, 0, 10, 10, 2, 1]], [[10, 10, 20, 20, 4, 0]], 0.5)[0];
 assert(bl.join() === '5,5,15,15,3,0.5', 'mistura linear');
 print('ok: onda');
+
+// AirPods (protocolo AAP, pacotes reais dos AirPods Pro 3 em 2026-12-10)
+assert(AIRPODS_MODES.map(m => m.id).join() === 'off,anc,transparency,adaptive', 'quatro modos dos AirPods');
+assert(AAP_START.map(hex).join(' ') === '00000400010002000000000000000000 040004004d00d700000000000000 040004000f00ffffffffff', 'handshake, funções e avisos, nesta ordem');
+assert(modeCommands('adaptive').map(hex).join() === '0400040009000d04000000', 'comando do adaptativo');
+assert(modeCommands('off').map(hex).join() === '0400040009003401000000,0400040009000d01000000', 'desligado liga antes o Permitir Desligado');
+let ev = parseAap(bytes('0400040009000d02000000'));
+assert(ev.mode === 'anc', 'aviso de modo = cancelamento de ruído');
+ev = parseAap(bytes('0400040004000302015f020104016002010801000401'));
+assert(ev.battery.right.level === 95 && ev.battery.left.level === 96 && ev.battery.case === null, 'bateria: direito, esquerdo e estojo desconectado');
+ev = parseAap(bytes('0400040004000302015f010104016402010801320101'));
+assert(ev.battery.right.charging && ev.battery.case.level === 50 && ev.battery.case.charging, 'bateria carregando');
+assert(parseAap(bytes('0400040009001800000000')) === null, 'outros avisos são ignorados');
+assert(parseAap(bytes('0400040009000d09000000')) === null, 'modo desconhecido = null');
+print('ok: airpods');

@@ -10,6 +10,8 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {MODES} from './qcy.js';
+import {AIRPODS_MODES, AAP_UUID} from './airpods.js';
+import {AirPodsLink} from './airpods-link.js';
 import {QcyLink} from './ble.js';
 import {COLS, STYLES, HOLD, MORPH, levels, Smoother, segments, morph, blend} from './wave.js';
 
@@ -31,6 +33,8 @@ class Indicator extends PanelMenu.Button {
         this._dir = dir;
         this._earbuds = Gio.icon_new_for_string(`${dir}/earbuds-symbolic.svg`);
         this._mode = null;
+        this._kind = null; // 'qcy', 'airpods' ou outro fone
+        this._modes = MODES;
         this._samples = new Int16Array(FFT_N);
         this._lv = new Float32Array(COLS);
         this._smoother = new Smoother();
@@ -50,6 +54,14 @@ class Indicator extends PanelMenu.Button {
         this._buildMenu();
 
         this.menu.connect('open-state-changed', (_m, open) => (open ? this._start() : this._stop()));
+
+        // AirPods: o UPower não dá a bateria; ela vem da conexão AAP, aberta enquanto estão conectados
+        this._bluez = Gio.DBus.system.signal_subscribe('org.bluez', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', null,
+            'org.bluez.Device1', Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _n, params) => {
+                if ('Connected' in params.recursiveUnpack()[1])
+                    this._findAirPods();
+            });
+        this._findAirPods();
 
         this._client = UPowerGlib.Client.new_full(null);
         this._client.connectObject(
@@ -73,6 +85,8 @@ class Indicator extends PanelMenu.Button {
         batt.add_child(this._mlabel);
         col.add_child(this._name);
         col.add_child(batt);
+        this._parts = new St.Label({style_class: 'bthb-parts', visible: false});
+        col.add_child(this._parts);
         head.add_child(col);
         this.menu.addMenuItem(head);
 
@@ -91,7 +105,16 @@ class Indicator extends PanelMenu.Button {
         this._statusLabel = new St.Label({style_class: 'bthb-status'});
         this._status.add_child(this._statusLabel);
         this._modeSection.addMenuItem(this._status);
-        this._modeItems = MODES.map(m => {
+        this._modeItems = [];
+        this.menu.addMenuItem(this._modeSection);
+        this._setModes(MODES);
+    }
+
+    _setModes(modes) {
+        this._modes = modes;
+        for (const {item} of this._modeItems)
+            item.destroy();
+        this._modeItems = modes.map(m => {
             const item = new PopupMenu.PopupBaseMenuItem({style_class: 'bthb-mode'});
             item.add_child(new St.Icon({gicon: Gio.icon_new_for_string(`${this._dir}/${m.icon}-symbolic.svg`), style_class: 'popup-menu-icon'}));
             item.add_child(new St.Label({text: m.name, y_align: Clutter.ActorAlign.CENTER}));
@@ -104,34 +127,102 @@ class Indicator extends PanelMenu.Button {
             this._modeSection.addMenuItem(item);
             return {m, item};
         });
-        this.menu.addMenuItem(this._modeSection);
         this._paintModes();
     }
 
+    _findAirPods() {
+        Gio.DBus.system.call('org.bluez', '/', 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects', null,
+            new GLib.VariantType('(a{oa{sa{sv}}})'), Gio.DBusCallFlags.NONE, 5000, null, (bus, res) => {
+                let mac = null;
+                try {
+                    for (const ifaces of Object.values(bus.call_finish(res).recursiveUnpack()[0])) {
+                        const d = ifaces['org.bluez.Device1'];
+                        if (d?.Connected && d.UUIDs?.includes(AAP_UUID)) {
+                            mac = d.Address;
+                            this._airpodsName = d.Alias ?? d.Name ?? 'AirPods';
+                        }
+                    }
+                } catch (e) {
+                    console.warn(`bt-headset-battery: BlueZ: ${e.message}`);
+                    return;
+                }
+                if (this._destroyed || mac === (this._aap ? this._aapMac : null))
+                    return;
+                this._aap?.close();
+                this._aap = null;
+                this._aapMac = mac;
+                this._airBattery = null;
+                if (mac) {
+                    const link = this._aap = new AirPodsLink(this._dir, mac, {
+                        onMode: id => {
+                            // o aviso de modo chega antes da bateria: guarda para quando o painel virar o dos AirPods
+                            this._airMode = id;
+                            if (this._kind === 'airpods')
+                                this._onMode(id);
+                        },
+                        onBattery: b => {
+                            this._airBattery = b;
+                            this._sync();
+                        },
+                        onClose: () => {
+                            if (this._aap !== link)
+                                return;
+                            this._aap = null;
+                            this._airBattery = null;
+                            this._sync();
+                        },
+                    });
+                }
+                this._sync();
+            });
+    }
+
+    // AirPods com bateria conhecida têm prioridade; senão, o fone que o UPower mostra.
     _sync() {
+        if (!this._client)
+            return;
         this._device?.disconnectObject(this);
         this._device = this._client.get_devices().find(d => AUDIO_KINDS.includes(d.kind));
-        this.visible = !!this._device;
-        if (!this._device) {
+        const kind = this._airBattery ? 'airpods' : this._device ? (/QCY/i.test(this._device.model) ? 'qcy' : 'other') : null;
+        if (kind !== this._kind) {
+            this._kind = kind;
+            this._mode = kind === 'airpods' ? this._airMode ?? null : null;
+            this._setModes(kind === 'airpods' ? AIRPODS_MODES : MODES);
+        }
+        this.visible = !!kind;
+        if (!kind) {
             this.menu.close();
             return;
         }
-        this._device.connectObject('notify::percentage', () => this._update(), this);
+        this._device?.connectObject('notify::percentage', () => this._update(), this);
         this._update();
     }
 
     _isQcy() {
-        return /QCY/i.test(this._device?.model ?? '');
+        return this._kind === 'qcy';
     }
 
     _update() {
-        const {model, percentage} = this._device;
-        if (this._isQcy())
+        let model, pct;
+        if (this._kind === 'airpods') {
+            const b = this._airBattery;
+            const buds = [b.left, b.right].filter(Boolean);
+            model = this._airpodsName;
+            pct = buds.length ? Math.min(...buds.map(x => x.level)) : (b.case?.level ?? 0);
             this._icon.gicon = this._earbuds;
-        else
-            this._icon.icon_name = /JBL/i.test(model) ? 'audio-headset-symbolic' : 'audio-headphones-symbolic';
+            const part = (name, x) => (x ? `${name} ${x.level}%${x.charging ? ' ⚡' : ''}` : null);
+            this._parts.text = [part('E', b.left), part('D', b.right), part('Estojo', b.case)].filter(Boolean).join('  ·  ');
+        } else {
+            ({model} = this._device);
+            pct = Math.round(this._device.percentage);
+            if (this._isQcy())
+                this._icon.gicon = this._earbuds;
+            else
+                this._icon.icon_name = /JBL/i.test(model) ? 'audio-headset-symbolic' : 'audio-headphones-symbolic';
+            this._parts.text = '';
+        }
+        this._parts.visible = !!this._parts.text;
 
-        const pct = Math.round(percentage);
         const cls = `bthb-fill${pct <= 20 ? ' low' : pct <= 50 ? ' mid' : ''}`;
         this._fill.width = Math.round(BAR_WIDTH * pct / 100);
         this._fill.style_class = cls;
@@ -140,7 +231,7 @@ class Indicator extends PanelMenu.Button {
         this._mfill.width = Math.round(120 * pct / 100);
         this._mfill.style_class = cls;
         this._mlabel.text = `${pct}%`;
-        this._modeSection.actor.visible = this._isQcy();
+        this._modeSection.actor.visible = this._kind === 'qcy' || this._kind === 'airpods';
     }
 
     // Cor e negrito só no modo selecionado; os outros ficam cinza. Etiqueta na barra fora do Normal.
@@ -153,7 +244,7 @@ class Indicator extends PanelMenu.Button {
             if (m.id === this._pending)
                 item.add_style_class_name(`bthb-on-${m.id}`), item.add_style_class_name('bthb-pending');
         }
-        const mode = MODES.find(m => m.id === this._mode);
+        const mode = this._modes.find(m => m.id === this._mode);
         this._badge.visible = !!mode?.badge;
         this._badge.text = mode?.badge ?? '';
         this._badge.style_class = `bthb-badge bthb-badge-${mode?.id ?? 'normal'}`;
@@ -165,12 +256,13 @@ class Indicator extends PanelMenu.Button {
     }
 
     async _pick(id) {
-        if (!this._link || id === this._mode)
+        const link = this._kind === 'airpods' ? this._aap : this._link;
+        if (!link || id === this._mode)
             return;
         this._pending = id;
         this._setStatus(null);
         this._paintModes();
-        const ok = await this._link.setMode(id);
+        const ok = await link.setMode(id);
         if (this._pendingTimer)
             GLib.source_remove(this._pendingTimer);
         // o fone confirma pelo aviso; sem ele, volta ao anterior
@@ -291,7 +383,7 @@ class Indicator extends PanelMenu.Button {
         for (const v of lv)
             vol += v;
         vol /= COLS;
-        const color = vol < SILENT ? [1, 1, 1] : rgb((MODES.find(m => m.id === this._mode) ?? MODES[0]).color);
+        const color = vol < SILENT ? [1, 1, 1] : rgb((this._modes.find(m => m.id === this._mode) ?? this._modes[0]).color);
         const alpha = vol < SILENT ? 0.3 : 1;
         const t = (GLib.get_monotonic_time() - (this._t0 ?? 0)) / 1e6;
         cr.setLineCap(Cairo.LineCap.ROUND);
@@ -313,7 +405,11 @@ class Indicator extends PanelMenu.Button {
     }
 
     destroy() {
+        this._destroyed = true;
         this._stop();
+        Gio.DBus.system.signal_unsubscribe(this._bluez);
+        this._aap?.close();
+        this._aap = null;
         this._device?.disconnectObject(this);
         this._client.disconnectObject(this);
         this._client = null;
